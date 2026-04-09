@@ -1901,6 +1901,8 @@ class OMLXAppDelegate(NSObject):
     def _open_with_auto_login(self, redirect_path: str):
         """Open a browser with auto-login to the admin panel.
 
+        Uses a one-time nonce so the API key never appears in the URL.
+
         Args:
             redirect_path: The admin path to redirect to (e.g., "/admin/dashboard").
         """
@@ -1911,12 +1913,28 @@ class OMLXAppDelegate(NSObject):
         api_key = self.config.get_server_api_key()
 
         if api_key:
+            import json
+            import urllib.request
             from urllib.parse import quote
 
-            webbrowser.open(
-                f"{base_url}/admin/auto-login"
-                f"?key={quote(api_key, safe='')}&redirect={quote(redirect_path, safe='/')}"
-            )
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/admin/api/create-auto-login",
+                    data=json.dumps({"redirect": redirect_path}).encode(),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    nonce = json.loads(resp.read())["nonce"]
+                webbrowser.open(
+                    f"{base_url}/admin/auto-login?nonce={quote(nonce, safe='')}"
+                )
+            except Exception:
+                # Fallback: open without auto-login
+                webbrowser.open(f"{base_url}{redirect_path}")
         else:
             webbrowser.open(f"{base_url}{redirect_path}")
 
