@@ -709,7 +709,7 @@ class AdminSecurityHeadersMiddleware:
                         (
                             b"content-security-policy",
                             b"default-src 'self'; "
-                            b"script-src 'self' 'nonce-"
+                            b"script-src 'self' 'unsafe-eval' 'nonce-"
                             + csp_nonce.encode()
                             + b"'; "
                             b"style-src 'self' 'unsafe-inline'; "
@@ -840,6 +840,8 @@ _LOGIN_RATE_LIMIT = 5  # max attempts
 _LOGIN_RATE_WINDOW = 60  # per 60 seconds
 _LOGIN_MAX_TRACKED_IPS = 10_000  # max IPs in rate-limit dict to bound memory
 
+_last_rate_limit_save: float = 0.0
+_RATE_LIMIT_SAVE_INTERVAL: float = 1.0  # seconds
 _rate_limit_file: "Path | None" = None
 
 
@@ -875,11 +877,16 @@ def _load_rate_limits() -> None:
 
 
 def _save_rate_limits() -> None:
-    """Persist rate-limit state to disk."""
+    """Persist rate-limit state to disk (debounced to once per second)."""
+    global _last_rate_limit_save
+    now = time.time()
+    if now - _last_rate_limit_save < _RATE_LIMIT_SAVE_INTERVAL:
+        return
     path = _init_rate_limit_file()
     if path:
         try:
             path.write_text(json.dumps(_login_attempts), encoding="utf-8")
+            _last_rate_limit_save = now
         except OSError:
             pass
 

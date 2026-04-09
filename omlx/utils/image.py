@@ -33,7 +33,7 @@ _MAX_PIXELS_PER_IMAGE = 16_000_000
 logger = logging.getLogger(__name__)
 
 
-def load_image(url_or_base64: str) -> Image.Image:
+def load_image(url_or_base64: str, _redirect_depth: int = 0) -> Image.Image:
     """
     Load an image from a URL or base64 data URI.
 
@@ -132,9 +132,11 @@ def load_image(url_or_base64: str) -> Image.Image:
             if response.status in (301, 302, 303, 307, 308):
                 redirect_url = response.getheader("Location")
                 conn.close()
+                if _redirect_depth >= 5:
+                    raise ValueError(f"Too many redirects (max 5) loading image from {hostname}")
                 if redirect_url:
                     # Recursive call validates the redirect target
-                    return load_image(redirect_url)
+                    return load_image(redirect_url, _redirect_depth=_redirect_depth + 1)
                 raise ValueError(f"Redirect with no Location header from {hostname}")
 
             img_bytes = response.read(_MAX_IMAGE_DOWNLOAD_BYTES + 1)

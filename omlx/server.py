@@ -689,13 +689,17 @@ async def get_engine(
         )
         raise HTTPException(status_code=404, detail=detail)
     except ModelTooLargeError as e:
-        raise HTTPException(status_code=507, detail=str(e))
+        logger.error("Model too large for available memory: %s", e)
+        raise HTTPException(status_code=507, detail="Insufficient memory to load model")
     except InsufficientMemoryError as e:
-        raise HTTPException(status_code=507, detail=str(e))
+        logger.error("Insufficient memory: %s", e)
+        raise HTTPException(status_code=507, detail="Insufficient memory to load model")
     except ModelLoadingError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        logger.error("Model loading error: %s", e)
+        raise HTTPException(status_code=409, detail="Model is currently loading or unavailable")
     except EnginePoolError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Engine pool error: %s", e)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
     # Validate engine type
     if engine_type == EngineType.EMBEDDING:
@@ -1110,6 +1114,16 @@ def init_server(
         if global_settings
         else ["http://localhost:*", "http://127.0.0.1:*"]
     )
+    # Guard: reject wildcard CORS when server is not localhost-only
+    server_host = global_settings.server.host if global_settings else host
+    localhost_hosts = {"localhost", "127.0.0.1", "0.0.0.0"}
+    if "*" in cors_origins and server_host not in localhost_hosts:
+        logger.warning(
+            "Wildcard CORS origin '*' is not allowed when server host is '%s' "
+            "(not localhost). Falling back to default localhost-only origins.",
+            server_host,
+        )
+        cors_origins = ["http://localhost:*", "http://127.0.0.1:*"]
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
@@ -2044,8 +2058,9 @@ async def create_chat_completion(
             or "template" in err_msg
             or isinstance(e, (AssertionError, ValueError))
         ):
+            logger.error("Chat template error for model '%s': %s", request.model, e)
             raise HTTPException(
-                status_code=400, detail=f"Chat template error: {e}"
+                status_code=400, detail="Chat template error: the model's chat template could not process the provided messages"
             )
         raise
     validate_context_window(num_prompt_tokens, request.model)
@@ -2515,9 +2530,9 @@ async def stream_completion(
             }
             yield f"data: {json.dumps(data)}\n\n"
     except Exception as e:
-        logger.error(f"Error during completion streaming: {e}")
+        logger.error("Error during completion streaming: %s", e, exc_info=True)
         error_data = {
-            "error": {"message": str(e), "type": "server_error"}
+            "error": {"message": "Internal server error", "type": "server_error"}
         }
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
@@ -2656,9 +2671,9 @@ async def stream_chat_completion(
                         )
                         yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
     except Exception as e:
-        logger.error(f"Error during chat streaming: {e}")
+        logger.error("Error during chat streaming: %s", e, exc_info=True)
         error_data = {
-            "error": {"message": str(e), "type": "server_error"}
+            "error": {"message": "Internal server error", "type": "server_error"}
         }
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
@@ -3329,8 +3344,9 @@ async def create_anthropic_message(
             or "template" in err_msg
             or isinstance(e, (AssertionError, ValueError))
         ):
+            logger.error("Chat template error for model '%s': %s", request.model, e)
             raise HTTPException(
-                status_code=400, detail=f"Chat template error: {e}"
+                status_code=400, detail="Chat template error: the model's chat template could not process the provided messages"
             )
         raise
     validate_context_window(num_prompt_tokens, request.model)
@@ -3673,8 +3689,9 @@ async def create_response(
             or "template" in err_msg
             or isinstance(e, (AssertionError, ValueError))
         ):
+            logger.error("Chat template error for model '%s': %s", request.model, e)
             raise HTTPException(
-                status_code=400, detail=f"Chat template error: {e}"
+                status_code=400, detail="Chat template error: the model's chat template could not process the provided messages"
             )
         raise
     validate_context_window(num_prompt_tokens, request.model)
