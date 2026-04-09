@@ -15,6 +15,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageOps
 
+# Guard against decompression bombs (e.g., small PNG decompressing to huge pixel buffer).
+# Pillow's default is 178M pixels; we use half that as a safer limit for a server.
+Image.MAX_IMAGE_PIXELS = 89_478_485
+
+# Maximum download size for image URLs (20 MB)
+_MAX_IMAGE_DOWNLOAD_BYTES = 20 * 1024 * 1024
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,12 +50,37 @@ def load_image(url_or_base64: str) -> Image.Image:
         except ValueError:
             raise ValueError(f"Invalid data URI format: {url_or_base64[:50]}...")
         img_bytes = base64.b64decode(data_part)
+        if len(img_bytes) > _MAX_IMAGE_DOWNLOAD_BYTES:
+            raise ValueError(
+                f"Base64 image data exceeds {_MAX_IMAGE_DOWNLOAD_BYTES // (1024*1024)}MB limit"
+            )
         img = Image.open(io.BytesIO(img_bytes))
     elif url_or_base64.startswith(("http://", "https://")):
+        import ipaddress
+        import socket
         import urllib.request
+        from urllib.parse import urlparse
+
+        # SSRF validation: resolve hostname and reject private/internal IPs
+        parsed = urlparse(url_or_base64)
+        hostname = parsed.hostname
+        if hostname:
+            try:
+                resolved_ip = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)[0][4][0]
+                addr = ipaddress.ip_address(resolved_ip)
+                if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+                    raise ValueError(
+                        f"Image URL resolves to private/internal address: {hostname}"
+                    )
+            except socket.gaierror:
+                raise ValueError(f"Cannot resolve image URL hostname: {hostname}")
 
         with urllib.request.urlopen(url_or_base64, timeout=30) as response:
-            img_bytes = response.read()
+            img_bytes = response.read(_MAX_IMAGE_DOWNLOAD_BYTES + 1)
+            if len(img_bytes) > _MAX_IMAGE_DOWNLOAD_BYTES:
+                raise ValueError(
+                    f"Image download exceeds {_MAX_IMAGE_DOWNLOAD_BYTES // (1024*1024)}MB limit"
+                )
         img = Image.open(io.BytesIO(img_bytes))
     else:
         # Try as local file path

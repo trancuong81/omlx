@@ -14,7 +14,6 @@ from omlx.config import (
     ModelConfig,
     GenerationConfig,
     SchedulerConfig,
-    CacheConfig,
     PagedSSDCacheConfig,
     MCPConfig,
     OMLXConfig,
@@ -86,10 +85,10 @@ class TestServerConfig:
     def test_default_values(self):
         """Test default configuration values."""
         config = ServerConfig()
-        assert config.host == "0.0.0.0"
+        assert config.host == "127.0.0.1"
         assert config.port == 8000
         assert config.log_level == "info"
-        assert config.cors_origins == ["*"]
+        assert config.cors_origins == ["http://localhost:*", "http://127.0.0.1:*"]
 
     def test_custom_values(self):
         """Test custom configuration values."""
@@ -242,7 +241,6 @@ class TestOMLXConfig:
         assert isinstance(config.model, ModelConfig)
         assert isinstance(config.generation, GenerationConfig)
         assert isinstance(config.scheduler, SchedulerConfig)
-        assert isinstance(config.cache, CacheConfig)
         assert isinstance(config.paged_ssd_cache, PagedSSDCacheConfig)
         assert isinstance(config.mcp, MCPConfig)
         assert config.continuous_batching is False
@@ -251,7 +249,7 @@ class TestOMLXConfig:
         """Test from_env with no environment variables."""
         with patch.dict(os.environ, {}, clear=True):
             config = OMLXConfig.from_env()
-            assert config.server.host == "0.0.0.0"
+            assert config.server.host == "127.0.0.1"
             assert config.server.port == 8000
 
     def test_from_env_with_variables(self):
@@ -355,12 +353,11 @@ class TestOMLXConfig:
         assert "model" in result
         assert "generation" in result
         assert "scheduler" in result
-        assert "cache" in result
         assert "paged_ssd_cache" in result
         assert "mcp" in result
         assert "continuous_batching" in result
 
-        assert result["server"]["host"] == "0.0.0.0"
+        assert result["server"]["host"] == "127.0.0.1"
         assert result["server"]["port"] == 8000
 
     def test_to_dict_with_paged_ssd_cache_dir(self):

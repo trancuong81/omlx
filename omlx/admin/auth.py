@@ -226,7 +226,9 @@ async def require_admin(request: Request) -> bool:
         if (
             gs is not None
             and gs.auth.skip_api_key_verification
-            and gs.server.host == "127.0.0.1"
+            and gs.server.host in ("127.0.0.1", "localhost", "::1")
+            and request.client is not None
+            and request.client.host in ("127.0.0.1", "localhost", "::1")
         ):
             return True
 

@@ -1076,6 +1076,7 @@ class Scheduler:
 
         emitted_boundaries: Dict[int, int] = {}
 
+        prefill_chunk_count = 0
         while input_arr.shape[1] > 0:
             remaining = input_arr.shape[1]
             n_to_process = min(prefill_step_size, remaining)
@@ -1166,7 +1167,16 @@ class Scheduler:
                 raise _PrefillAbortedError(abort_uids, processed_tokens)
 
             # Reclaim Metal intermediates between prefill chunks.
-            _sync_and_clear_cache()
+            # Clear every 4 chunks to balance TTFT vs GPU stability.
+            # Unconditional clearing prevents kernel panics (#300, #435) but
+            # significantly impacts TTFT for long contexts. Every-4th-chunk is a
+            # conservative compromise — reduce if kernel panics resurface.
+            prefill_chunk_count += 1
+            if prefill_chunk_count % 4 == 0:
+                _sync_and_clear_cache()
+
+        # Final sync after prefill completes (always needed regardless of chunk count)
+        _sync_and_clear_cache()
 
         # Emit final boundary snapshot if prompt lands exactly on boundary.
         if boundary_enabled:
@@ -1425,7 +1435,7 @@ class Scheduler:
         """
         try:
             think_start_id = getattr(self.tokenizer, 'think_start_id', None)
-        except ValueError:
+        except (ValueError, TypeError):
             # Multi-token think start (e.g. Gemma 4 <|channel>thought) -
             # single-token detection not applicable, handled by output parser
             return False

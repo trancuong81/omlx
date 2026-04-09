@@ -35,104 +35,68 @@ def _restore_getter(original):
 class TestAutoLogin:
     """Tests for GET /admin/auto-login endpoint."""
 
-    def test_auto_login_success_redirects_to_dashboard(self):
-        """Valid API key should redirect to the specified path with session cookie."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(key="test-key", redirect="/admin/dashboard")
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin/dashboard"
-            # Check that session cookie is set
-            cookie_header = result.headers.get("set-cookie", "")
-            assert "omlx_admin_session" in cookie_header
-        finally:
-            _restore_getter(original)
-
-    def test_auto_login_success_redirects_to_chat(self):
-        """Valid API key should redirect to chat page."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(key="test-key", redirect="/admin/chat")
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin/chat"
-        finally:
-            _restore_getter(original)
-
-    def test_auto_login_invalid_key_redirects_to_login(self):
-        """Invalid API key should redirect to login page without session cookie."""
-        mock_settings = _mock_global_settings(api_key="correct-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(key="wrong-key", redirect="/admin/dashboard")
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin"
-            cookie_header = result.headers.get("set-cookie", "")
-            assert "omlx_admin_session" not in cookie_header
-        finally:
-            _restore_getter(original)
-
-    def test_auto_login_empty_key_redirects_to_login(self):
-        """Empty API key should redirect to login page."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(key="", redirect="/admin/dashboard")
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin"
-        finally:
-            _restore_getter(original)
-
-    def test_auto_login_no_server_key_redirects_to_login(self):
-        """No server API key configured should redirect to login page."""
-        mock_settings = _mock_global_settings(api_key=None)
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(key="any-key", redirect="/admin/dashboard")
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin"
-        finally:
-            _restore_getter(original)
+    def test_auto_login_no_nonce_redirects_to_login(self):
+        """No nonce should redirect to login page."""
+        result = asyncio.run(
+            admin_routes.auto_login(redirect="/admin/dashboard")
+        )
+        assert result.status_code == 302
+        assert result.headers["location"] == "/admin"
+        cookie_header = result.headers.get("set-cookie", "")
+        assert "omlx_admin_session" not in cookie_header
 
     def test_auto_login_invalid_redirect_returns_400(self):
         """Redirect path not starting with /admin should return 400."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.auto_login(
-                        key="test-key", redirect="https://evil.com"
-                    )
-                )
-            assert exc_info.value.status_code == 400
-            assert "Invalid redirect path" in exc_info.value.detail
-        finally:
-            _restore_getter(original)
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(
+                admin_routes.auto_login(redirect="https://evil.com")
+            )
+        assert exc_info.value.status_code == 400
+        assert "Invalid redirect path" in exc_info.value.detail
 
-    def test_auto_login_redirect_to_admin_root(self):
-        """Redirect to /admin (exact match) should be allowed."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
+    def test_auto_login_valid_nonce_redirects(self):
+        """Valid nonce should authenticate and redirect."""
+        nonce = "test-nonce-123"
+        admin_routes._auto_login_nonces[nonce] = (
+            time.time() + 30,
+            "/admin/dashboard",
+        )
         try:
             result = asyncio.run(
-                admin_routes.auto_login(key="test-key", redirect="/admin")
+                admin_routes.auto_login(nonce=nonce)
+            )
+            assert result.status_code == 302
+            assert result.headers["location"] == "/admin/dashboard"
+            cookie_header = result.headers.get("set-cookie", "")
+            assert "omlx_admin_session" in cookie_header
+            # Nonce should be consumed (single-use)
+            assert nonce not in admin_routes._auto_login_nonces
+        finally:
+            admin_routes._auto_login_nonces.pop(nonce, None)
+
+    def test_auto_login_expired_nonce_redirects_to_login(self):
+        """Expired nonce should redirect to login page."""
+        nonce = "expired-nonce"
+        admin_routes._auto_login_nonces[nonce] = (
+            time.time() - 10,  # expired
+            "/admin/dashboard",
+        )
+        try:
+            result = asyncio.run(
+                admin_routes.auto_login(nonce=nonce)
             )
             assert result.status_code == 302
             assert result.headers["location"] == "/admin"
         finally:
-            _restore_getter(original)
+            admin_routes._auto_login_nonces.pop(nonce, None)
+
+    def test_auto_login_invalid_nonce_redirects_to_login(self):
+        """Invalid nonce should redirect to login page."""
+        result = asyncio.run(
+            admin_routes.auto_login(nonce="nonexistent-nonce")
+        )
+        assert result.status_code == 302
+        assert result.headers["location"] == "/admin"
 
 
 class TestLoginPage:
@@ -238,26 +202,44 @@ class TestSkipAdminAuth:
         return mock
 
     def test_require_admin_skipped_on_localhost(self):
-        """require_admin should pass when skip_api_key_verification=True and host=127.0.0.1."""
+        """require_admin should pass when skip=True, config host=127.0.0.1, and request from localhost."""
         gs = self._mock_gs(skip=True, host="127.0.0.1")
         original = admin_auth._get_global_settings
         admin_auth._get_global_settings = lambda: gs
         try:
             mock_request = MagicMock()
             mock_request.cookies.get.return_value = None  # No session cookie
+            mock_request.client.host = "127.0.0.1"
             result = asyncio.run(admin_auth.require_admin(mock_request))
             assert result is True
         finally:
             admin_auth._get_global_settings = original
 
     def test_require_admin_not_skipped_on_remote_host(self):
-        """require_admin should still require auth when host is not localhost."""
+        """require_admin should still require auth when config host is not localhost."""
         gs = self._mock_gs(skip=True, host="0.0.0.0")
         original = admin_auth._get_global_settings
         admin_auth._get_global_settings = lambda: gs
         try:
             mock_request = MagicMock()
             mock_request.cookies.get.return_value = None
+            mock_request.client.host = "127.0.0.1"
+            mock_request.headers.get.return_value = "application/json"
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(admin_auth.require_admin(mock_request))
+            assert exc_info.value.status_code == 401
+        finally:
+            admin_auth._get_global_settings = original
+
+    def test_require_admin_not_skipped_on_remote_client(self):
+        """require_admin should still require auth when request comes from remote IP."""
+        gs = self._mock_gs(skip=True, host="127.0.0.1")
+        original = admin_auth._get_global_settings
+        admin_auth._get_global_settings = lambda: gs
+        try:
+            mock_request = MagicMock()
+            mock_request.cookies.get.return_value = None
+            mock_request.client.host = "192.168.1.100"
             mock_request.headers.get.return_value = "application/json"
             with pytest.raises(HTTPException) as exc_info:
                 asyncio.run(admin_auth.require_admin(mock_request))
@@ -273,6 +255,7 @@ class TestSkipAdminAuth:
         try:
             mock_request = MagicMock()
             mock_request.cookies.get.return_value = None
+            mock_request.client.host = "127.0.0.1"
             mock_request.headers.get.return_value = "application/json"
             with pytest.raises(HTTPException) as exc_info:
                 asyncio.run(admin_auth.require_admin(mock_request))
