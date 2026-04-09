@@ -226,17 +226,17 @@ class ChatCompletionRequest(BaseModel):
     """Request for chat completion."""
     model: str
     messages: List[Message]
-    temperature: float | None = None
-    top_p: float | None = None
-    max_tokens: Optional[int] = None
+    temperature: float | None = Field(None, ge=0.0, le=2.0)
+    top_p: float | None = Field(None, ge=0.0, le=1.0)
+    max_tokens: Optional[int] = Field(None, ge=1)
     stream: bool = False
     stream_options: Optional[StreamOptions] = None
     stop: Optional[List[str]] = None
-    min_p: float | None = None
-    xtc_probability: float | None = None
-    xtc_threshold: float | None = None
-    presence_penalty: float | None = None
-    frequency_penalty: float | None = None
+    min_p: float | None = Field(None, ge=0.0, le=1.0)
+    xtc_probability: float | None = Field(None, ge=0.0, le=1.0)
+    xtc_threshold: float | None = Field(None, ge=0.0, le=1.0)
+    presence_penalty: float | None = Field(None, ge=-2.0, le=2.0)
+    frequency_penalty: float | None = Field(None, ge=-2.0, le=2.0)
     # Tool calling
     tools: Optional[List[ToolDefinition]] = None
     tool_choice: Optional[Union[str, dict]] = None  # "auto", "none", or specific tool
@@ -325,17 +325,17 @@ class CompletionRequest(BaseModel):
     """Request for text completion."""
     model: str
     prompt: Union[str, List[str]]
-    temperature: float | None = None
-    top_p: float | None = None
-    max_tokens: Optional[int] = None
+    temperature: float | None = Field(None, ge=0.0, le=2.0)
+    top_p: float | None = Field(None, ge=0.0, le=1.0)
+    max_tokens: Optional[int] = Field(None, ge=1)
     stream: bool = False
     stream_options: Optional[StreamOptions] = None
     stop: Optional[List[str]] = None
-    min_p: float | None = None
-    xtc_probability: float | None = None
-    xtc_threshold: float | None = None
-    presence_penalty: float | None = None
-    frequency_penalty: float | None = None
+    min_p: float | None = Field(None, ge=0.0, le=1.0)
+    xtc_probability: float | None = Field(None, ge=0.0, le=1.0)
+    xtc_threshold: float | None = Field(None, ge=0.0, le=1.0)
+    presence_penalty: float | None = Field(None, ge=-2.0, le=2.0)
+    frequency_penalty: float | None = Field(None, ge=-2.0, le=2.0)
     # Seed for reproducible generation (best-effort)
     seed: Optional[int] = None
 
