@@ -141,24 +141,25 @@ def _patched_generation_batch_step(self):
 
     result = _original_generation_batch_step(self)
 
-    # self._next_tokens contains the just-sampled tokens (async eval pending).
-    # We need to accept them NOW so the next __call__ fills the correct bitmask.
-    if any(self.logits_processors):
+    # Cache the grammar check on first call — avoids per-step iteration
+    # over all logits_processors for requests that don't use grammar.
+    if not hasattr(self, '_has_grammar'):
         from .api.grammar import GrammarConstraintProcessor
-
-        has_grammar = any(
+        self._has_grammar = any(
             isinstance(p, GrammarConstraintProcessor)
             for procs in self.logits_processors
             for p in procs
-        )
-        if has_grammar:
-            # Force eval of the sampled tokens so we can read them.
-            mx.eval(self._next_tokens)
-            sampled = self._next_tokens.tolist()
-            for e in range(len(self.uids)):
-                for proc in self.logits_processors[e]:
-                    if isinstance(proc, GrammarConstraintProcessor):
-                        proc.accept_token(sampled[e])
+        ) if self.logits_processors and any(self.logits_processors) else False
+
+    if self._has_grammar:
+        from .api.grammar import GrammarConstraintProcessor
+        # Force eval of the sampled tokens so we can read them.
+        mx.eval(self._next_tokens)
+        sampled = self._next_tokens.tolist()
+        for e in range(len(self.uids)):
+            for proc in self.logits_processors[e]:
+                if isinstance(proc, GrammarConstraintProcessor):
+                    proc.accept_token(sampled[e])
 
     return result
 
@@ -1545,8 +1546,7 @@ class Scheduler:
                 self._emit_prefill_boundary_snapshot(
                     request, prompt_cache, total_tokens
                 )
-
-        _sync_and_clear_cache()
+                _sync_and_clear_cache()
 
         # Restore _rope_deltas after cached VLM prefill (for decode capture)
         if vlm_embeds is not None and _saved_rope_deltas is not None:

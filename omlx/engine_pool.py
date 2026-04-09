@@ -96,6 +96,7 @@ class EnginePool:
         self._scheduler_config = scheduler_config or SchedulerConfig()
         self._process_memory_enforcer: object | None = None  # Set by server
         self._settings_manager: object | None = None  # Set by server
+        self._global_settings: object | None = None  # Set by server
         self._suppress_ttl: bool = False  # Suppress TTL during benchmarks
 
     @property
@@ -591,6 +592,10 @@ class EnginePool:
         entry.is_loading = True
         entry.abort_loading = False
         try:
+            trust_remote_code = True  # default
+            if self._global_settings:
+                trust_remote_code = self._global_settings.model.trust_remote_code
+
             effective_type = entry.engine_type
             if force_lm and effective_type == "vlm":
                 effective_type = "batched"
@@ -741,6 +746,7 @@ class EnginePool:
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
+                        trust_remote_code=trust_remote_code,
                     )
                     await engine.start()
 
@@ -770,6 +776,7 @@ class EnginePool:
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
+                        trust_remote_code=trust_remote_code,
                     )
                     await engine.start()
 

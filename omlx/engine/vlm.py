@@ -40,6 +40,7 @@ from ..models.vlm import VLMModelAdapter
 from ..patches.gated_delta_advance import apply_gated_delta_advance_patch
 from ..patches.qwen3_5_attention import apply_qwen3_5_attention_patch
 from ..utils.image import (
+    async_extract_images_from_messages,
     compute_image_hash,
     compute_per_image_hashes,
     extract_images_from_messages,
@@ -460,6 +461,13 @@ class VLMBatchedEngine(BaseEngine):
         )
 
         _fix_processor_none_pixels(self._processor)
+
+        if self._trust_remote_code:
+            logger.warning(
+                "VLM '%s' loaded with trust_remote_code=True — "
+                "custom code from the model repository was executed.",
+                self._model_name,
+            )
 
         # Initialize vision feature cache
         vision_ssd_dir = None
@@ -1419,10 +1427,13 @@ class VLMBatchedEngine(BaseEngine):
         if not self._loaded:
             await self.start()
 
+        # Extract images async to avoid blocking the MLX executor with network I/O
+        preloaded = await async_extract_images_from_messages(messages)
+
         loop = asyncio.get_running_loop()
         prompt, vlm_embeds, vlm_kwargs, image_hash, image_cache_key_start, image_cache_key_ranges = await loop.run_in_executor(
             self._engine._mlx_executor,
-            self._process_chat_messages, messages, tools, kwargs,
+            self._process_chat_messages, messages, tools, kwargs, preloaded,
         )
 
         return await self.generate(
@@ -1459,6 +1470,9 @@ class VLMBatchedEngine(BaseEngine):
         if not self._loaded:
             await self.start()
 
+        # Extract images async to avoid blocking the MLX executor with network I/O
+        preloaded = await async_extract_images_from_messages(messages)
+
         # Run vision encoding on the MLX executor thread to avoid blocking
         # the event loop.  Blocking here (synchronous mx.eval) prevents
         # uvicorn from managing HTTP keep-alive connections, causing
@@ -1466,7 +1480,7 @@ class VLMBatchedEngine(BaseEngine):
         loop = asyncio.get_running_loop()
         prompt, vlm_embeds, vlm_kwargs, image_hash, image_cache_key_start, image_cache_key_ranges = await loop.run_in_executor(
             self._engine._mlx_executor,
-            self._process_chat_messages, messages, tools, kwargs,
+            self._process_chat_messages, messages, tools, kwargs, preloaded,
         )
 
         # SpecPrefill: compute system prompt token count for protection.
@@ -1570,11 +1584,19 @@ class VLMBatchedEngine(BaseEngine):
         """
         Process chat messages, extracting images and preparing VLM inputs.
 
+        Args:
+            preloaded: Optional pre-extracted (text_messages, images) tuple
+                from async image loading. If provided, skips synchronous
+                image extraction.
+
         Returns:
             Tuple of (prompt_or_token_ids, vlm_embeds, vlm_kwargs, image_hash)
         """
-        # Extract images from messages
-        text_messages, images = extract_images_from_messages(messages)
+        if preloaded is not None:
+            text_messages, images = preloaded
+        else:
+            # Extract images from messages
+            text_messages, images = extract_images_from_messages(messages)
 
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
 
@@ -1613,13 +1635,13 @@ class VLMBatchedEngine(BaseEngine):
         messages: list[dict[str, Any]],
         tools: list[dict] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
-    ) -> int:
+        return_prompt: bool = False,
+    ) -> int | tuple[int, str]:
         """Count prompt tokens for chat messages (text-only approximation).
 
         For VLM messages with images, this counts only the text tokens.
         Image tokens are added during vision encoding and vary by model.
         """
-        # Extract text-only version for token counting
         from ..utils.image import extract_images_from_messages
         text_messages, _ = extract_images_from_messages(messages)
 
@@ -1627,7 +1649,10 @@ class VLMBatchedEngine(BaseEngine):
         prompt = self._apply_chat_template(
             text_messages, template_tools, chat_template_kwargs=chat_template_kwargs
         )
-        return len(self._tokenizer.encode(prompt))
+        count = len(self._tokenizer.encode(prompt))
+        if return_prompt:
+            return count, prompt
+        return count
 
     def has_active_requests(self) -> bool:
         """Check if the engine has active in-flight requests."""

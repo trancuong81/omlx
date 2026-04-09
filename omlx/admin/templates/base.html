@@ -29,7 +29,7 @@
     <!-- Lucide Icons -->
     <script src="/admin/static/js/lucide.min.js"></script>
 
-    <script>
+    <script nonce="{{ request.state.csp_nonce }}">
         // Apply theme immediately to prevent flash of wrong theme
         (function() {
             var theme = localStorage.getItem('omlx-chat-theme') || 'light';
@@ -37,7 +37,7 @@
         })();
     </script>
 
-    <script>
+    <script nonce="{{ request.state.csp_nonce }}">
         // i18n locale strings
         window._t = {{ locale_json | safe }};
         window.t = function(key) { return window._t[key] !== undefined ? window._t[key] : key; };
@@ -118,7 +118,7 @@
 <body class="font-sans bg-white text-neutral-900 antialiased selection:bg-neutral-900 selection:text-white">
     {% block content %}{% endblock %}
 
-    <script>
+    <script nonce="{{ request.state.csp_nonce }}">
         // Lucide icon processor — bypasses createIcons() which has Safari issues.
         // Directly creates SVGs from lucide.icons definitions.
         (function() {
