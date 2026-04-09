@@ -127,7 +127,7 @@ class ServerSettings:
             host=data.get("host", "127.0.0.1"),
             port=data.get("port", 8000),
             log_level=data.get("log_level", "info"),
-            cors_origins=data.get("cors_origins", ["*"]),
+            cors_origins=data.get("cors_origins", ["http://localhost:*", "http://127.0.0.1:*"]),
             server_aliases=data.get("server_aliases", []),
         )
 
@@ -140,6 +140,7 @@ class ModelSettings:
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     max_model_memory: str = "auto"  # "auto" means 80% of RAM
     model_fallback: bool = False  # Use default model when requested model not found
+    trust_remote_code: bool = True  # Trust remote code when loading models
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
@@ -193,6 +194,7 @@ class ModelSettings:
             "model_dir": self.model_dirs[0] if self.model_dirs else self.model_dir,
             "max_model_memory": self.max_model_memory,
             "model_fallback": self.model_fallback,
+            "trust_remote_code": self.trust_remote_code,
         }
 
     @classmethod
@@ -207,6 +209,7 @@ class ModelSettings:
             model_dir=data.get("model_dir"),
             max_model_memory=data.get("max_model_memory", "auto"),
             model_fallback=data.get("model_fallback", False),
+            trust_remote_code=data.get("trust_remote_code", True),
         )
 
 
@@ -791,6 +794,8 @@ class GlobalSettings:
             self.model.model_dir = dirs[0] if dirs else None
         if max_model_memory := os.getenv("OMLX_MAX_MODEL_MEMORY"):
             self.model.max_model_memory = max_model_memory
+        if trust_rc := os.getenv("OMLX_TRUST_REMOTE_CODE"):
+            self.model.trust_remote_code = trust_rc.lower() in ("true", "1", "yes")
 
         # Memory enforcement settings
         if max_process_memory := os.getenv("OMLX_MAX_PROCESS_MEMORY"):

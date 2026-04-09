@@ -3,12 +3,15 @@
 
 import base64
 import io
+import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
 from PIL import Image
 
 from omlx.utils.image import (
+    async_extract_images_from_messages,
+    async_load_image,
     compute_image_hash,
     compute_per_image_hashes,
     extract_images_from_messages,
@@ -78,23 +81,56 @@ class TestLoadImage:
         loaded = load_image(uri)
         assert isinstance(loaded, Image.Image)
 
-    @patch("urllib.request.urlopen")
-    def test_load_from_url(self, mock_urlopen):
-        """Load image from HTTP URL."""
+    @patch("omlx.utils.image.http.client.HTTPConnection")
+    @patch("omlx.utils.image.socket.socket")
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_load_from_url(self, mock_getaddrinfo, mock_socket_cls, mock_conn_cls):
+        """Load image from HTTP URL with SSRF-safe connection."""
+        import socket as _socket
+
         img = _make_test_image(4, 4)
         buf = io.BytesIO()
         img.save(buf, format="PNG")
-        buf.seek(0)
-        mock_urlopen.return_value.__enter__ = MagicMock(return_value=buf)
-        mock_urlopen.return_value.__exit__ = MagicMock(return_value=False)
+        raw_bytes = buf.getvalue()
 
-        loaded = load_image("https://example.com/image.png")
+        # Mock DNS resolution returning a public IP
+        mock_getaddrinfo.return_value = [
+            (_socket.AF_INET, _socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))
+        ]
+
+        # Mock socket
+        mock_sock = MagicMock()
+        mock_socket_cls.return_value = mock_sock
+
+        # Mock HTTP connection and response
+        mock_conn = MagicMock()
+        mock_conn_cls.return_value = mock_conn
+        mock_response = MagicMock()
+        mock_response.status = 200
+        mock_response.read.return_value = raw_bytes
+        mock_conn.getresponse.return_value = mock_response
+
+        loaded = load_image("http://example.com/image.png")
         assert isinstance(loaded, Image.Image)
 
     def test_load_invalid_format_raises(self):
         """Invalid input raises ValueError."""
         with pytest.raises((ValueError, IOError)):
             load_image("not-a-valid-image-source")
+
+    def test_rejects_local_file_path(self, tmp_path):
+        """Local file paths must be rejected to prevent filesystem probing."""
+        img = _make_test_image(4, 4)
+        path = tmp_path / "test.png"
+        img.save(path)
+
+        with pytest.raises(ValueError, match="Local file path"):
+            load_image(str(path))
+
+    def test_rejects_relative_path(self):
+        """Relative paths must also be rejected."""
+        with pytest.raises(ValueError, match="Local file path"):
+            load_image("some/image.png")
 
     def test_load_invalid_base64_raises(self):
         """Invalid base64 data raises error."""
@@ -253,6 +289,15 @@ class TestExtractImagesFromMessages:
         assert len(images) == 1
 
 
+def test_compute_image_hash_uses_xxhash():
+    """Image hashing should use xxhash for performance."""
+    img = _make_test_image(4, 4, "red")
+    result = compute_image_hash([img])
+    assert result is not None
+    # xxh64 produces 64-bit = 16 hex chars (vs SHA256's 64 hex chars)
+    assert len(result) == 16, f"Expected 16-char xxh64 hex, got {len(result)} chars: {result}"
+
+
 # =============================================================================
 # Tests: compute_image_hash
 # =============================================================================
@@ -269,7 +314,7 @@ class TestComputeImageHash:
         img = _make_test_image(4, 4, "red")
         result = compute_image_hash([img])
         assert isinstance(result, str)
-        assert len(result) == 64  # SHA256 hex
+        assert len(result) == 16  # xxh64 hex
 
     def test_deterministic(self):
         """Same image produces same hash."""
@@ -325,3 +370,158 @@ class TestComputePerImageHashes:
     def test_empty_returns_empty(self):
         """Empty list returns empty list."""
         assert compute_per_image_hashes([]) == []
+
+
+# =============================================================================
+# Tests: per-image pixel limits
+# =============================================================================
+
+class TestPixelLimits:
+    """Tests for per-image pixel count enforcement."""
+
+    def test_rejects_oversized_image_from_base64(self):
+        """Images exceeding per-image pixel limit must be rejected."""
+        small_img = _make_test_image(4, 4)
+        b64 = _image_to_base64(small_img)
+        uri = f"data:image/png;base64,{b64}"
+
+        with patch("omlx.utils.image._MAX_PIXELS_PER_IMAGE", 10):
+            with pytest.raises(ValueError, match="exceeds.*pixel limit"):
+                load_image(uri)
+
+    def test_allows_image_under_limit(self):
+        """Images under the pixel limit should load normally."""
+        img = _make_test_image(4, 4)
+        b64 = _image_to_base64(img)
+        uri = f"data:image/png;base64,{b64}"
+
+        loaded = load_image(uri)
+        assert loaded.size == (4, 4)
+
+
+# =============================================================================
+# Tests: SSRF validation in load_image
+# =============================================================================
+
+class TestSSRFValidation:
+    """SSRF protection: reject private/internal IPs, handle DNS edge cases."""
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_rejects_loopback_ipv4(self, mock_gai):
+        mock_gai.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))
+        ]
+        with pytest.raises(ValueError, match="private/internal"):
+            load_image("https://evil.example.com/img.png")
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_rejects_loopback_ipv6(self, mock_gai):
+        mock_gai.return_value = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", 0, 0, 0))
+        ]
+        with pytest.raises(ValueError, match="private/internal"):
+            load_image("https://evil.example.com/img.png")
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_rejects_10_x_private(self, mock_gai):
+        mock_gai.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.0.0.1", 0))
+        ]
+        with pytest.raises(ValueError, match="private/internal"):
+            load_image("https://evil.example.com/img.png")
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_rejects_172_16_private(self, mock_gai):
+        mock_gai.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("172.16.0.1", 0))
+        ]
+        with pytest.raises(ValueError, match="private/internal"):
+            load_image("https://evil.example.com/img.png")
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_rejects_192_168_private(self, mock_gai):
+        mock_gai.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.1.1", 0))
+        ]
+        with pytest.raises(ValueError, match="private/internal"):
+            load_image("https://evil.example.com/img.png")
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_rejects_link_local(self, mock_gai):
+        mock_gai.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.169.254", 0))
+        ]
+        with pytest.raises(ValueError, match="private/internal"):
+            load_image("https://evil.example.com/img.png")
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_rejects_if_any_result_is_private(self, mock_gai):
+        """All getaddrinfo results must be public — one private IP rejects."""
+        mock_gai.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.0.0.1", 0)),
+        ]
+        with pytest.raises(ValueError, match="private/internal"):
+            load_image("https://evil.example.com/img.png")
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_dns_resolution_failure(self, mock_gai):
+        mock_gai.side_effect = socket.gaierror("Name resolution failed")
+        with pytest.raises(ValueError, match="Cannot resolve"):
+            load_image("https://nonexistent.example.com/img.png")
+
+    @patch("omlx.utils.image.socket.getaddrinfo")
+    def test_empty_dns_results(self, mock_gai):
+        mock_gai.return_value = []
+        with pytest.raises(ValueError, match="Cannot resolve"):
+            load_image("https://empty-dns.example.com/img.png")
+
+
+# =============================================================================
+# Tests: async_load_image
+# =============================================================================
+
+import asyncio
+
+
+class TestAsyncLoadImage:
+    """Tests for async_load_image()."""
+
+    def test_async_load_base64(self):
+        """Async load of a base64 data URI returns correct image."""
+        img = _make_test_image(8, 8, "green")
+        b64 = _image_to_base64(img)
+        uri = f"data:image/png;base64,{b64}"
+        loaded = asyncio.run(async_load_image(uri))
+        assert isinstance(loaded, Image.Image)
+        assert loaded.size == (8, 8)
+
+
+# =============================================================================
+# Tests: async_extract_images_from_messages
+# =============================================================================
+
+
+class TestAsyncExtractImages:
+    """Tests for async_extract_images_from_messages()."""
+
+    def test_extract_base64_images(self):
+        """Async extraction of base64 images from messages."""
+        img = _make_test_image(4, 4, "red")
+        b64 = _image_to_base64(img)
+        messages = [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is this?"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            ]}
+        ]
+        text_msgs, images = asyncio.run(async_extract_images_from_messages(messages))
+        assert len(images) == 1
+        assert text_msgs[0]["content"] == "What is this?"
+
+    def test_text_only_messages(self):
+        """Text-only messages return empty image list via async path."""
+        messages = [{"role": "user", "content": "Hello"}]
+        text_msgs, images = asyncio.run(async_extract_images_from_messages(messages))
+        assert len(images) == 0
+        assert text_msgs[0]["content"] == "Hello"

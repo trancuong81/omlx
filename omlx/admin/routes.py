@@ -669,6 +669,65 @@ def _apply_sampling_settings_runtime(
 # =============================================================================
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+class AdminSecurityHeadersMiddleware:
+    """ASGI middleware that adds security headers to admin HTML responses.
+
+    Adds X-Frame-Options, Content-Security-Policy, and X-Content-Type-Options
+    headers to all HTML responses served under the /admin path.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if not path.startswith("/admin"):
+            await self.app(scope, receive, send)
+            return
+
+        # Generate a per-request CSP nonce and store in ASGI scope state.
+        # Templates access it via request.state.csp_nonce.
+        csp_nonce = secrets.token_urlsafe(16)
+        scope.setdefault("state", {})["csp_nonce"] = csp_nonce
+
+        content_type_value = b""
+
+        async def send_with_security_headers(message):
+            nonlocal content_type_value
+            if message["type"] == "http.response.start":
+                headers = dict(message.get("headers", []))
+                content_type_value = headers.get(b"content-type", b"")
+                if b"text/html" in content_type_value:
+                    extra = [
+                        (b"x-frame-options", b"DENY"),
+                        (
+                            b"content-security-policy",
+                            b"default-src 'self'; "
+                            b"script-src 'self' 'nonce-"
+                            + csp_nonce.encode()
+                            + b"'; "
+                            b"style-src 'self' 'unsafe-inline'; "
+                            b"img-src 'self' data:; "
+                            b"font-src 'self' data:; "
+                            b"frame-ancestors 'none'",
+                        ),
+                        (b"x-content-type-options", b"nosniff"),
+                    ]
+                    message = {
+                        **message,
+                        "headers": list(message.get("headers", [])) + extra,
+                    }
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 static_dir = Path(__file__).parent / "static"
 
@@ -779,6 +838,50 @@ def set_admin_getters(
 _login_attempts: dict[str, list[float]] = {}
 _LOGIN_RATE_LIMIT = 5  # max attempts
 _LOGIN_RATE_WINDOW = 60  # per 60 seconds
+_LOGIN_MAX_TRACKED_IPS = 10_000  # max IPs in rate-limit dict to bound memory
+
+_rate_limit_file: "Path | None" = None
+
+
+def _init_rate_limit_file() -> "Path | None":
+    """Get the rate-limit persistence file path from global settings."""
+    global _rate_limit_file
+    if _rate_limit_file is not None:
+        return _rate_limit_file
+    try:
+        gs = _get_global_settings()
+        if gs:
+            _rate_limit_file = Path(gs.base_path) / "rate_limits.json"
+            _load_rate_limits()
+    except Exception:
+        pass
+    return _rate_limit_file
+
+
+def _load_rate_limits() -> None:
+    """Load persisted rate-limit state from disk."""
+    global _login_attempts
+    if _rate_limit_file and _rate_limit_file.exists():
+        try:
+            data = json.loads(_rate_limit_file.read_text(encoding="utf-8"))
+            now = time.time()
+            _login_attempts = {
+                ip: [t for t in ts if now - t < _LOGIN_RATE_WINDOW]
+                for ip, ts in data.items()
+                if isinstance(ts, list)
+            }
+        except (json.JSONDecodeError, OSError):
+            _login_attempts = {}
+
+
+def _save_rate_limits() -> None:
+    """Persist rate-limit state to disk."""
+    path = _init_rate_limit_file()
+    if path:
+        try:
+            path.write_text(json.dumps(_login_attempts), encoding="utf-8")
+        except OSError:
+            pass
 
 
 def _mask_api_key(api_key: str | None) -> str:
@@ -792,6 +895,7 @@ def _mask_api_key(api_key: str | None) -> str:
 
 def _check_login_rate_limit(client_ip: str) -> bool:
     """Return True if the request is allowed, False if rate-limited."""
+    _init_rate_limit_file()
     now = time.time()
     attempts = _login_attempts.get(client_ip, [])
     attempts = [t for t in attempts if now - t < _LOGIN_RATE_WINDOW]
@@ -802,6 +906,17 @@ def _check_login_rate_limit(client_ip: str) -> bool:
     for ip in stale_ips:
         del _login_attempts[ip]
 
+    # FIFO eviction: if dict exceeds max tracked IPs, drop oldest entries.
+    if len(_login_attempts) > _LOGIN_MAX_TRACKED_IPS:
+        sorted_ips = sorted(
+            _login_attempts.items(),
+            key=lambda kv: kv[1][-1] if kv[1] else 0,
+        )
+        excess = len(_login_attempts) - _LOGIN_MAX_TRACKED_IPS
+        for ip, _ in sorted_ips[:excess]:
+            del _login_attempts[ip]
+
+    _save_rate_limits()
     return len(attempts) < _LOGIN_RATE_LIMIT
 
 
@@ -810,6 +925,7 @@ def _record_login_attempt(client_ip: str):
     if client_ip not in _login_attempts:
         _login_attempts[client_ip] = []
     _login_attempts[client_ip].append(time.time())
+    _save_rate_limits()
 
 
 # Auto-login nonces: {nonce: (expiry_timestamp, redirect_path)}
@@ -1013,18 +1129,13 @@ async def chat_page(request: Request, is_admin: bool = Depends(require_admin)):
     Render the chat page for interacting with models.
 
     Requires admin authentication via session cookie.
-    The API key is injected into the template context so that
-    the chat page can auto-set it in localStorage, bypassing
-    the manual API key entry modal.
+    The session cookie is used directly for API authentication,
+    so no API key injection is needed.
 
     Returns:
         HTML chat page.
     """
-    global_settings = _get_global_settings()
-    api_key = global_settings.auth.api_key if global_settings else ""
-    return templates.TemplateResponse(
-        request, "chat.html", {"api_key": api_key or ""}
-    )
+    return templates.TemplateResponse(request, "chat.html", {})
 
 
 @router.get("/static/{path:path}")

@@ -273,13 +273,28 @@ async def verify_api_key(
         return True
 
     # Extract API key from Bearer token or x-api-key header
-    if credentials is not None:
+    api_key_value = None
+    api_key_provided = False
+
+    if credentials is not None and credentials.credentials:
         api_key_value = credentials.credentials
+        api_key_provided = True
     else:
         # Fallback: check x-api-key header (Anthropic SDK compatibility)
-        api_key_value = request.headers.get("x-api-key")
-        if api_key_value is None:
-            raise HTTPException(status_code=401, detail="API key required")
+        xapi = request.headers.get("x-api-key")
+        if xapi:
+            api_key_value = xapi
+            api_key_provided = True
+
+    # If no API key was provided at all, accept a valid admin session cookie
+    # (allows the browser-based chat page to authenticate via its session).
+    if not api_key_provided:
+        from .admin.auth import SESSION_COOKIE_NAME, verify_session_token
+
+        session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if session_cookie and verify_session_token(session_cookie):
+            return True  # Authenticated via admin session
+        raise HTTPException(status_code=401, detail="API key required")
 
     # Check main key and sub keys
     sub_keys = (
@@ -428,7 +443,7 @@ except ImportError:
     pass
 
 # Include admin routes
-from .admin.routes import router as admin_router, set_admin_getters
+from .admin.routes import router as admin_router, set_admin_getters, AdminSecurityHeadersMiddleware
 from .admin.auth import _RedirectToLogin
 set_admin_getters(
     get_server_state,
@@ -437,6 +452,7 @@ set_admin_getters(
     lambda: _server_state.global_settings,
 )
 app.include_router(admin_router)
+app.add_middleware(AdminSecurityHeadersMiddleware)
 
 
 @app.exception_handler(_RedirectToLogin)
@@ -1089,13 +1105,17 @@ def init_server(
         init_auth(global_settings.auth.secret_key, lambda: _server_state.global_settings)
 
     # Configure CORS middleware from settings
-    cors_origins = global_settings.server.cors_origins if global_settings else ["*"]
+    cors_origins = (
+        global_settings.server.cors_origins
+        if global_settings
+        else ["http://localhost:*", "http://127.0.0.1:*"]
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "OPTIONS", "DELETE"],
+        allow_headers=["Authorization", "Content-Type", "x-api-key"],
     )
     logger.info(f"CORS origins: {cors_origins}")
 
@@ -1144,6 +1164,7 @@ def init_server(
 
     # Discover models (use pinned models from settings file)
     _server_state.engine_pool._settings_manager = _server_state.settings_manager
+    _server_state.engine_pool._global_settings = _server_state.global_settings
     _server_state.engine_pool.discover_models(dir_list, pinned_models)
     _server_state.engine_pool.apply_settings_overrides(_server_state.settings_manager)
 
@@ -2008,9 +2029,10 @@ async def create_chat_completion(
     if tools_for_template and "gemma" in (resolved_model or "").lower():
         tools_for_template = enrich_tool_params_for_gemma4(tools_for_template)
     try:
-        num_prompt_tokens = engine.count_chat_tokens(
+        num_prompt_tokens, _prerendered_prompt = engine.count_chat_tokens(
             messages, tools_for_template,
             chat_template_kwargs=merged_ct_kwargs or None,
+            return_prompt=True,
         )
     except Exception as e:
         # Catch chat template rendering failures: Jinja2 TemplateError,
@@ -2088,6 +2110,9 @@ async def create_chat_completion(
     # Add chat template kwargs
     if merged_ct_kwargs:
         chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs
+
+    if _prerendered_prompt:
+        chat_kwargs["_prerendered_prompt"] = _prerendered_prompt
 
     # SpecPrefill: per-request overrides (fall back to model_settings)
     if request.specprefill is not None:
@@ -3291,9 +3316,10 @@ async def create_anthropic_message(
 
     # Validate context window before sending to model
     try:
-        num_prompt_tokens = engine.count_chat_tokens(
+        num_prompt_tokens, _prerendered_prompt = engine.count_chat_tokens(
             messages, internal_tools,
             chat_template_kwargs=merged_ct_kwargs or None,
+            return_prompt=True,
         )
     except Exception as e:
         err_name = type(e).__name__.lower()
@@ -3308,6 +3334,9 @@ async def create_anthropic_message(
             )
         raise
     validate_context_window(num_prompt_tokens, request.model)
+
+    if _prerendered_prompt:
+        chat_kwargs["_prerendered_prompt"] = _prerendered_prompt
 
     # Add stop sequences
     if request.stop_sequences:
@@ -3630,10 +3659,11 @@ async def create_response(
 
     # Validate context window
     try:
-        num_prompt_tokens = engine.count_chat_tokens(
+        num_prompt_tokens, _prerendered_prompt = engine.count_chat_tokens(
             messages,
             tools_for_template,
             chat_template_kwargs=merged_ct_kwargs or None,
+            return_prompt=True,
         )
     except Exception as e:
         err_name = type(e).__name__.lower()
@@ -3694,6 +3724,9 @@ async def create_response(
         chat_kwargs["tools"] = tools_for_template
     if merged_ct_kwargs:
         chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs
+
+    if _prerendered_prompt:
+        chat_kwargs["_prerendered_prompt"] = _prerendered_prompt
 
     if request.stream:
         return StreamingResponse(
