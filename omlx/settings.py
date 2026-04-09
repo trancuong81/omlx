@@ -138,7 +138,7 @@ class ModelSettings:
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     max_model_memory: str = "auto"  # "auto" means 80% of RAM
     model_fallback: bool = False  # Use default model when requested model not found
-    trust_remote_code: bool = True  # Trust remote code when loading models
+    trust_remote_code: bool = False  # Require explicit opt-in for remote code execution
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
