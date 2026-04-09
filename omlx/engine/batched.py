@@ -70,6 +70,7 @@ class BatchedEngine(BaseEngine):
         self._loaded = False
         self._grammar_compiler = None
         self._grammar_compiler_init_attempted = False
+        self._specprefill_system_end_cache: dict[str, int] = {}
 
     @property
     def model_name(self) -> str:
@@ -214,6 +215,13 @@ class BatchedEngine(BaseEngine):
             get_mlx_executor(), _load_model_sync
         )
 
+        if self._trust_remote_code:
+            logger.warning(
+                "Model '%s' loaded with trust_remote_code=True — "
+                "custom code from the model repository was executed.",
+                self._model_name,
+            )
+
         # Apply post-load transforms (e.g., IndexCache for DSA models)
         from ..utils.model_loading import apply_post_load_transforms
 
@@ -341,7 +349,8 @@ class BatchedEngine(BaseEngine):
         messages: list[dict[str, Any]],
         tools: list[dict] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
-    ) -> int:
+        return_prompt: bool = False,
+    ) -> int | tuple[int, str]:
         """
         Count prompt tokens for chat messages after applying chat template.
 
@@ -349,16 +358,20 @@ class BatchedEngine(BaseEngine):
             messages: List of chat messages
             tools: Optional tool definitions
             chat_template_kwargs: Optional kwargs for chat template
+            return_prompt: If True, return (count, rendered_prompt) tuple
 
         Returns:
-            Number of prompt tokens
+            Number of prompt tokens, or (count, prompt) if return_prompt=True
         """
         messages = self._preprocess_messages(messages)
         template_tools = convert_tools_for_template(tools) if tools else None
         prompt = self._apply_chat_template(
             messages, template_tools, chat_template_kwargs=chat_template_kwargs
         )
-        return len(self._tokenizer.encode(prompt))
+        count = len(self._tokenizer.encode(prompt))
+        if return_prompt:
+            return count, prompt
+        return count
 
     async def generate(
         self,
@@ -637,22 +650,33 @@ class BatchedEngine(BaseEngine):
         )
 
         # SpecPrefill: compute system prompt token count for protection.
-        # Can't template system-only messages (most templates require user),
-        # so compute by subtracting non-system from full prompt tokens.
+        # Cached by system message content hash — avoids redundant double-
+        # tokenization when the same system prompt is reused across requests.
         if kwargs.get("specprefill") is not False:
+            system_msgs = [m for m in messages if m.get("role") in ("system", "developer")]
             non_system = [m for m in messages if m.get("role") not in ("system", "developer")]
-            if len(non_system) < len(messages) and non_system:
-                try:
-                    non_system_prompt = self._apply_chat_template(
-                        non_system, template_tools, chat_template_kwargs=ct_kwargs
-                    )
-                    full_tokens = len(self._tokenizer.encode(prompt))
-                    non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
-                    system_end = full_tokens - non_system_tokens
-                    if system_end > 0:
-                        kwargs["specprefill_system_end"] = system_end
-                except Exception as e:
-                    logger.debug(f"SpecPrefill: system_end calc failed: {e}")
+            if system_msgs and non_system:
+                import hashlib
+                cache_key = hashlib.sha256(
+                    str([m.get("content", "") for m in system_msgs]).encode()
+                ).hexdigest()
+
+                cached = self._specprefill_system_end_cache.get(cache_key)
+                if cached is not None:
+                    kwargs["specprefill_system_end"] = cached
+                else:
+                    try:
+                        non_system_prompt = self._apply_chat_template(
+                            non_system, template_tools, chat_template_kwargs=ct_kwargs
+                        )
+                        full_tokens = len(self._tokenizer.encode(prompt))
+                        non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
+                        system_end = full_tokens - non_system_tokens
+                        if system_end > 0:
+                            kwargs["specprefill_system_end"] = system_end
+                            self._specprefill_system_end_cache[cache_key] = system_end
+                    except Exception as e:
+                        logger.debug(f"SpecPrefill: system_end calc failed: {e}")
 
         async for output in self.stream_generate(
             prompt=prompt,

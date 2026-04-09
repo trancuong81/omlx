@@ -65,7 +65,7 @@ def create_session_token(remember: bool = False) -> str:
         >>> verify_session_token(token)
         True
     """
-    payload = {"admin": True, "remember": remember}
+    payload = {"admin": True, "remember": remember, "sid": secrets.token_hex(16)}
     return _serializer.dumps(payload)
 
 

@@ -341,7 +341,7 @@
 {% endblock %}
 
 {% block content %}
-<script>
+<script nonce="{{ request.state.csp_nonce }}">
     // Apply theme immediately before render to prevent flash
     (function() {
         const theme = localStorage.getItem('omlx-chat-theme') || 'light';
@@ -821,7 +821,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce }}">
     // Configure marked.js
     marked.use({
         breaks: true,
@@ -926,20 +926,12 @@
             _prefillInterval: null,      // setInterval handle for pre-generation polling
 
             async init() {
-                // Auto-inject API key from server (admin session already authenticated)
-                const serverApiKey = {{ api_key | tojson }};
-                if (serverApiKey) {
-                    localStorage.setItem('omlx_chat_api_key', serverApiKey);
-                }
-
-                // Check for stored API key
-                const storedKey = localStorage.getItem('omlx_chat_api_key');
-                if (storedKey) {
-                    this.apiKeySet = true;
-                    await this.loadModels();
-                    this.loadChatHistory();
-                    this.fetchMcpTools();
-                }
+                // Session cookie provides primary authentication for API calls.
+                // Manual API key in localStorage still supported as fallback.
+                this.apiKeySet = true;
+                await this.loadModels();
+                this.loadChatHistory();
+                this.fetchMcpTools();
 
                 // Apply theme
                 this.applyTheme();

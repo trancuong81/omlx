@@ -138,8 +138,8 @@ class TestDashboardPage:
 class TestChatPageApiKeyInjection:
     """Tests for GET /admin/chat API key template injection."""
 
-    def test_chat_page_passes_api_key_in_context(self):
-        """Chat page should include API key in template context."""
+    def test_chat_page_no_api_key_in_context(self):
+        """Chat page should NOT include API key in template context (security fix)."""
         mock_settings = _mock_global_settings(api_key="test-chat-key")
         original = _patch_getter(mock_settings)
         try:
@@ -152,13 +152,13 @@ class TestChatPageApiKeyInjection:
                 mock_templates.TemplateResponse.assert_called_once_with(
                     mock_request,
                     "chat.html",
-                    {"api_key": "test-chat-key"},
+                    {},
                 )
         finally:
             _restore_getter(original)
 
-    def test_chat_page_passes_empty_when_no_key(self):
-        """Chat page should pass empty string when no API key is configured."""
+    def test_chat_page_empty_context_when_no_key(self):
+        """Chat page should pass empty context when no API key is configured."""
         mock_settings = _mock_global_settings(api_key=None)
         original = _patch_getter(mock_settings)
         try:
@@ -170,12 +170,12 @@ class TestChatPageApiKeyInjection:
                 )
                 call_args = mock_templates.TemplateResponse.call_args
                 context = call_args[0][2]
-                assert context["api_key"] == ""
+                assert "api_key" not in context
         finally:
             _restore_getter(original)
 
-    def test_chat_page_passes_empty_when_no_settings(self):
-        """Chat page should pass empty string when global settings is None."""
+    def test_chat_page_empty_context_when_no_settings(self):
+        """Chat page should pass empty context when global settings is None."""
         original = admin_routes._get_global_settings
         admin_routes._get_global_settings = lambda: None
         try:
@@ -187,7 +187,7 @@ class TestChatPageApiKeyInjection:
                 )
                 call_args = mock_templates.TemplateResponse.call_args
                 context = call_args[0][2]
-                assert context["api_key"] == ""
+                assert "api_key" not in context
         finally:
             admin_routes._get_global_settings = original
 
@@ -414,6 +414,38 @@ class _FakeResponse:
 
     def json(self):
         return self._json
+
+
+class TestSessionTokenIdentifier:
+    """Tests for per-session unique identifier in tokens."""
+
+    @classmethod
+    def setup_class(cls):
+        admin_auth.init_auth("test-secret-key-for-tests")
+
+    def test_token_contains_session_id(self):
+        token = admin_auth.create_session_token()
+        payload = admin_auth._serializer.loads(token, max_age=None)
+        assert "sid" in payload
+        assert isinstance(payload["sid"], str)
+        assert len(payload["sid"]) > 0
+
+    def test_tokens_have_unique_session_ids(self):
+        token1 = admin_auth.create_session_token()
+        token2 = admin_auth.create_session_token()
+        p1 = admin_auth._serializer.loads(token1, max_age=None)
+        p2 = admin_auth._serializer.loads(token2, max_age=None)
+        assert p1["sid"] != p2["sid"]
+
+    def test_verification_still_works(self):
+        token = admin_auth.create_session_token(remember=False)
+        assert admin_auth.verify_session_token(token) is True
+
+    def test_remember_token_contains_sid(self):
+        token = admin_auth.create_session_token(remember=True)
+        payload = admin_auth._serializer.loads(token, max_age=None)
+        assert "sid" in payload
+        assert payload["remember"] is True
 
 
 class TestCheckUpdate:

@@ -41,7 +41,7 @@ class TestServerSettings:
         assert settings.host == "127.0.0.1"
         assert settings.port == 8000
         assert settings.log_level == "info"
-        assert settings.cors_origins == ["*"]
+        assert settings.cors_origins == ["http://localhost:*", "http://127.0.0.1:*"]
 
     def test_custom_values(self):
         """Test custom values."""
@@ -64,7 +64,7 @@ class TestServerSettings:
             "host": "127.0.0.1",
             "port": 8000,
             "log_level": "info",
-            "cors_origins": ["*"],
+            "cors_origins": ["http://localhost:*", "http://127.0.0.1:*"],
         }
 
     def test_from_dict(self):
@@ -74,7 +74,7 @@ class TestServerSettings:
         assert settings.host == "0.0.0.0"
         assert settings.port == 9000
         assert settings.log_level == "debug"
-        assert settings.cors_origins == ["*"]  # default
+        assert settings.cors_origins == ["http://localhost:*", "http://127.0.0.1:*"]  # default
 
     def test_from_dict_with_cors_origins(self):
         """Test creation from dictionary with cors_origins."""
@@ -96,7 +96,13 @@ class TestServerSettings:
         assert settings.host == "127.0.0.1"  # default
         assert settings.port == 9000
         assert settings.log_level == "info"  # default
-        assert settings.cors_origins == ["*"]  # default
+        assert settings.cors_origins == ["http://localhost:*", "http://127.0.0.1:*"]  # default
+
+    def test_server_settings_from_dict_cors_default(self):
+        """CORS default in from_dict must match the dataclass field default."""
+        settings = ServerSettings.from_dict({})
+        assert settings.cors_origins == ["http://localhost:*", "http://127.0.0.1:*"]
+        assert settings.cors_origins != ["*"], "Wildcard CORS must not be the default"
 
 
 class TestModelSettings:
@@ -202,6 +208,7 @@ class TestModelSettings:
             "model_dir": "/models",
             "max_model_memory": "32GB",
             "model_fallback": False,
+            "trust_remote_code": True,
         }
 
     def test_from_dict(self):
@@ -776,7 +783,7 @@ class TestGlobalSettings:
             ]
 
     def test_load_without_cors_origins_uses_default(self):
-        """Test that missing cors_origins in settings.json uses default ['*']."""
+        """Test that missing cors_origins in settings.json uses restrictive default."""
         with tempfile.TemporaryDirectory() as tmpdir:
             settings_file = Path(tmpdir) / "settings.json"
             settings_file.write_text(
@@ -784,7 +791,7 @@ class TestGlobalSettings:
             )
 
             settings = GlobalSettings.load(base_path=tmpdir)
-            assert settings.server.cors_origins == ["*"]
+            assert settings.server.cors_origins == ["http://localhost:*", "http://127.0.0.1:*"]
 
     def test_save_creates_directory(self):
         """Test save creates base directory if needed."""
@@ -1702,10 +1709,44 @@ class TestCORSMiddleware:
             resp = client.options(
                 "/v1/models",
                 headers={
-                    "Origin": "https://example.com",
+                    "Origin": "http://localhost:3000",
                     "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "Authorization",
                 },
             )
             assert resp.status_code == 200
             assert "access-control-allow-origin" in resp.headers
-            assert resp.headers["access-control-allow-origin"] == "*"
+            assert resp.headers["access-control-allow-origin"] == "http://localhost:3000"
+
+
+class TestModelSettingsTrustRemoteCode:
+    """Tests for trust_remote_code in ModelSettings."""
+
+    def test_default_is_true(self):
+        settings = ModelSettings()
+        assert settings.trust_remote_code is True
+
+    def test_from_dict_with_false(self):
+        settings = ModelSettings.from_dict({"trust_remote_code": False})
+        assert settings.trust_remote_code is False
+
+    def test_from_dict_missing_defaults_true(self):
+        settings = ModelSettings.from_dict({})
+        assert settings.trust_remote_code is True
+
+    def test_to_dict_includes_field(self):
+        settings = ModelSettings(trust_remote_code=False)
+        d = settings.to_dict()
+        assert d["trust_remote_code"] is False
+
+    def test_env_override(self, tmp_path):
+        with patch.dict(os.environ, {"OMLX_TRUST_REMOTE_CODE": "false"}):
+            gs = GlobalSettings(base_path=tmp_path)
+            gs._apply_env_overrides()
+            assert gs.model.trust_remote_code is False
+
+    def test_env_override_true(self, tmp_path):
+        with patch.dict(os.environ, {"OMLX_TRUST_REMOTE_CODE": "true"}):
+            gs = GlobalSettings(base_path=tmp_path)
+            gs._apply_env_overrides()
+            assert gs.model.trust_remote_code is True
