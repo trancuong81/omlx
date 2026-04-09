@@ -113,7 +113,7 @@ class ServerSettings:
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "info"
-    cors_origins: list[str] = field(default_factory=lambda: ["*"])
+    cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:*", "http://127.0.0.1:*"])
     server_aliases: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -961,6 +961,8 @@ class GlobalSettings:
         try:
             with open(settings_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
+            # Restrict permissions: only owner can read/write (contains API keys, secrets)
+            os.chmod(settings_file, 0o600)
             logger.info(f"Saved settings to {settings_file}")
         except OSError as e:
             logger.error(f"Failed to save settings to {settings_file}: {e}")

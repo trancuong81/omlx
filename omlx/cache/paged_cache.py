@@ -24,6 +24,7 @@ Reference: vLLM v1 - vllm/v1/core/block_pool.py, vllm/v1/core/kv_cache_utils.py
 
 from __future__ import annotations
 
+import array
 import hashlib
 import logging
 import threading
@@ -110,7 +111,9 @@ def compute_block_hash(
         hasher.update(b"omlx-root")
 
     # Include token content
-    hasher.update(bytes(str(tuple(token_ids)), "utf-8"))
+    # Binary pack token IDs for faster hashing (vs string encoding).
+    # Note: this changes hash output, invalidating any persisted cache entries.
+    hasher.update(array.array("i", token_ids).tobytes())
 
     # Include extra keys if present
     if extra_keys:

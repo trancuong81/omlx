@@ -1173,8 +1173,8 @@
                 const haikuModel = this.globalSettings.claude_code.haiku_model || 'select-a-model';
                 const parts = [];
                 parts.push(this.shellEnvAssign('ANTHROPIC_BASE_URL', `http://${this.displayHost}:${port}`));
-                if (this.stats.api_key) {
-                    parts.push(this.shellEnvAssign('ANTHROPIC_AUTH_TOKEN', this.stats.api_key));
+                if (this.stats.has_api_key) {
+                    parts.push(this.shellEnvAssign('ANTHROPIC_AUTH_TOKEN', '<your-api-key>'));
                 }
                 parts.push(this.shellEnvAssign('ANTHROPIC_DEFAULT_OPUS_MODEL', opusModel));
                 parts.push(this.shellEnvAssign('ANTHROPIC_DEFAULT_SONNET_MODEL', sonnetModel));
@@ -1211,8 +1211,8 @@
                 const cli = this.stats.cli_prefix || 'omlx';
                 const model = this.globalSettings.integrations.codex_model || 'select-a-model';
                 const parts = [`${this.shellQuote(cli)} launch codex --model ${this.shellQuote(model)}`];
-                if (this.stats.api_key) {
-                    parts.push(`--api-key ${this.shellQuote(this.stats.api_key)}`);
+                if (this.stats.has_api_key) {
+                    parts.push(`--api-key '<your-api-key>'`);
                 }
                 return parts.join(' ');
             },
@@ -1221,8 +1221,8 @@
                 const cli = this.stats.cli_prefix || 'omlx';
                 const model = this.globalSettings.integrations.opencode_model || 'select-a-model';
                 const parts = [`${this.shellQuote(cli)} launch opencode --model ${this.shellQuote(model)}`];
-                if (this.stats.api_key) {
-                    parts.push(`--api-key ${this.shellQuote(this.stats.api_key)}`);
+                if (this.stats.has_api_key) {
+                    parts.push(`--api-key '<your-api-key>'`);
                 }
                 return parts.join(' ');
             },
@@ -1232,8 +1232,8 @@
                 const model = this.globalSettings.integrations.openclaw_model || 'select-a-model';
                 const profile = this.globalSettings.integrations.openclaw_tools_profile || 'full';
                 const parts = [`${this.shellQuote(cli)} launch openclaw --model ${this.shellQuote(model)}`];
-                if (this.stats.api_key) {
-                    parts.push(`--api-key ${this.shellQuote(this.stats.api_key)}`);
+                if (this.stats.has_api_key) {
+                    parts.push(`--api-key '<your-api-key>'`);
                 }
                 parts.push(`--tools-profile ${this.shellQuote(profile)}`);
                 return parts.join(' ');

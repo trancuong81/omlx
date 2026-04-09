@@ -262,10 +262,13 @@ async def verify_api_key(
     if _server_state.api_key is None:
         return True
 
-    # Skip verification if enabled
+    # Skip verification if enabled and both config and request are localhost
     if (
         _server_state.global_settings is not None
         and _server_state.global_settings.auth.skip_api_key_verification
+        and _server_state.global_settings.server.host in ("127.0.0.1", "localhost", "::1")
+        and request.client is not None
+        and request.client.host in ("127.0.0.1", "localhost", "::1")
     ):
         return True
 
@@ -285,7 +288,8 @@ async def verify_api_key(
         else []
     )
     if not verify_any_api_key(api_key_value, _server_state.api_key, sub_keys):
-        logger.warning("Rejected API key: %r", api_key_value)
+        masked = api_key_value[:4] + "***" if len(api_key_value) >= 4 else "***"
+        logger.warning("Rejected API key: %s", masked)
         raise HTTPException(status_code=401, detail="Invalid API key")
 
     return True
@@ -881,6 +885,14 @@ def get_sampling_params(
             max_tokens = ocr_defaults["max_tokens"]
         else:
             max_tokens = global_sampling.max_tokens
+
+    # Clamp max_tokens to context window size (prompt + generation can't exceed it)
+    max_context = global_sampling.max_context_window
+    if max_context and max_tokens and max_tokens > max_context:
+        logger.debug(
+            f"Clamping max_tokens from {max_tokens} to max_context_window {max_context}"
+        )
+        max_tokens = max_context
 
     # XTC probability: request > default (0.0 = disabled)
     xtc_probability = req_xtc_probability if req_xtc_probability is not None else 0.0
@@ -4310,7 +4322,7 @@ Note: Use the omlx CLI for full feature support.
     parser.add_argument(
         "--host",
         type=str,
-        default="0.0.0.0",
+        default="127.0.0.1",
         help="Host to bind to",
     )
     parser.add_argument(
