@@ -223,7 +223,13 @@ async def require_admin(request: Request) -> bool:
     # Skip admin auth when skip_api_key_verification is enabled
     if _get_global_settings is not None:
         gs = _get_global_settings()
-        if gs is not None and gs.auth.skip_api_key_verification:
+        if (
+            gs is not None
+            and gs.auth.skip_api_key_verification
+            and gs.server.host in ("127.0.0.1", "localhost", "::1")
+            and request.client is not None
+            and request.client.host in ("127.0.0.1", "localhost", "::1")
+        ):
             return True
 
     if not verify_session(request):

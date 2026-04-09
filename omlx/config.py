@@ -54,10 +54,10 @@ def parse_size(size_str: str) -> int:
 class ServerConfig:
     """Server configuration."""
 
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "info"
-    cors_origins: List[str] = field(default_factory=lambda: ["*"])
+    cors_origins: List[str] = field(default_factory=lambda: ["http://localhost:*", "http://127.0.0.1:*"])
 
 
 @dataclass
@@ -90,14 +90,6 @@ class SchedulerConfig:
     completion_batch_size: int = 8
     stream_interval: int = 1
     enable_thinking: Optional[bool] = None
-
-
-@dataclass
-class CacheConfig:
-    """Cache configuration (deprecated, kept for compatibility)."""
-
-    # All cache options moved to PagedSSDCacheConfig
-    pass
 
 
 @dataclass
@@ -142,7 +134,6 @@ class OMLXConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
-    cache: CacheConfig = field(default_factory=CacheConfig)
     paged_ssd_cache: PagedSSDCacheConfig = field(default_factory=PagedSSDCacheConfig)
     mcp: MCPConfig = field(default_factory=MCPConfig)
 
@@ -262,7 +253,6 @@ class OMLXConfig:
             "model": asdict(self.model),
             "generation": asdict(self.generation),
             "scheduler": asdict(self.scheduler),
-            "cache": asdict(self.cache),
             "paged_ssd_cache": {
                 **asdict(self.paged_ssd_cache),
                 "cache_dir": str(self.paged_ssd_cache.cache_dir) if self.paged_ssd_cache.cache_dir else None,

@@ -16,7 +16,6 @@ import secrets
 import shutil
 import sys
 import time
-from collections import deque
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -823,6 +822,58 @@ def set_admin_getters(
     _refresh_i18n_globals()
 
 
+# Login rate limiting: per-IP attempt tracking
+_login_attempts: dict[str, list[float]] = {}
+_LOGIN_RATE_LIMIT = 5  # max attempts
+_LOGIN_RATE_WINDOW = 60  # per 60 seconds
+
+
+def _mask_api_key(api_key: str | None) -> str:
+    """Return a masked version of the API key for display (last 4 chars visible)."""
+    if not api_key:
+        return ""
+    if len(api_key) <= 4:
+        return "••••"
+    return "••••" + api_key[-4:]
+
+
+def _check_login_rate_limit(client_ip: str) -> bool:
+    """Return True if the request is allowed, False if rate-limited."""
+    now = time.time()
+    attempts = _login_attempts.get(client_ip, [])
+    attempts = [t for t in attempts if now - t < _LOGIN_RATE_WINDOW]
+    _login_attempts[client_ip] = attempts
+
+    # Periodic cleanup: remove stale IPs with no recent attempts.
+    stale_ips = [ip for ip, ts in _login_attempts.items() if not ts]
+    for ip in stale_ips:
+        del _login_attempts[ip]
+
+    return len(attempts) < _LOGIN_RATE_LIMIT
+
+
+def _record_login_attempt(client_ip: str):
+    """Record a login attempt for rate limiting."""
+    if client_ip not in _login_attempts:
+        _login_attempts[client_ip] = []
+    _login_attempts[client_ip].append(time.time())
+
+
+# Auto-login nonces: {nonce: (expiry_timestamp, redirect_path)}
+# Short-lived (30s), single-use, for macOS app auto-login flow.
+_auto_login_nonces: dict[str, tuple[float, str]] = {}
+_NONCE_TTL = 30  # seconds
+
+
+def _should_use_secure_cookies() -> bool:
+    """Return True if cookies should have the secure flag (non-localhost)."""
+    global_settings = _get_global_settings()
+    if not global_settings:
+        return False
+    host = global_settings.server.host
+    return host not in ("127.0.0.1", "localhost", "0.0.0.0", "::1")
+
+
 def set_hf_downloader(downloader):
     """Set the HFDownloader instance for admin routes.
 
@@ -1051,7 +1102,9 @@ async def admin_static(path: str):
 
 
 @router.post("/api/login")
-async def login(request: LoginRequest, response: Response):
+async def login(
+    request: LoginRequest, response: Response, raw_request: Request = None
+):
     """
     Authenticate with API key and create session.
 
@@ -1061,13 +1114,22 @@ async def login(request: LoginRequest, response: Response):
     Args:
         request: LoginRequest containing the API key.
         response: FastAPI response object for setting cookies.
+        raw_request: FastAPI Request for client IP extraction.
 
     Returns:
         JSON response with success status.
 
     Raises:
-        HTTPException: 400 if no API key configured, 401 if invalid.
+        HTTPException: 400 if no API key configured, 429 if rate-limited, 401 if invalid.
     """
+    client_ip = raw_request.client.host if raw_request and raw_request.client else "unknown"
+    if not _check_login_rate_limit(client_ip):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts. Please try again later.",
+        )
+    _record_login_attempt(client_ip)
+
     global_settings = _get_global_settings()
     server_api_key = global_settings.auth.api_key if global_settings else None
 
@@ -1093,6 +1155,7 @@ async def login(request: LoginRequest, response: Response):
         value=token,
         httponly=True,
         samesite="lax",
+        secure=_should_use_secure_cookies(),
         max_age=cookie_max_age,
     )
 
@@ -1160,6 +1223,7 @@ async def setup_api_key(request: SetupApiKeyRequest, response: Response):
         value=token,
         httponly=True,
         samesite="lax",
+        secure=_should_use_secure_cookies(),
         max_age=86400,  # 24 hours
     )
 
@@ -1181,29 +1245,51 @@ async def logout(response: Response):
     return {"success": True}
 
 
+@router.post("/api/create-auto-login")
+async def create_auto_login_nonce(
+    request: Request,
+    is_admin: bool = Depends(require_admin),
+):
+    """Create a one-time nonce for auto-login. Requires admin auth."""
+    body = await request.json()
+    redirect = body.get("redirect", "/admin/dashboard")
+    if not redirect.startswith("/admin"):
+        raise HTTPException(status_code=400, detail="Invalid redirect path")
+
+    # Prune expired nonces
+    now = time.time()
+    expired = [k for k, (exp, _) in _auto_login_nonces.items() if now > exp]
+    for k in expired:
+        del _auto_login_nonces[k]
+
+    nonce = secrets.token_urlsafe(32)
+    _auto_login_nonces[nonce] = (now + _NONCE_TTL, redirect)
+    return {"nonce": nonce}
+
+
 @router.get("/auto-login")
-async def auto_login(key: str = "", redirect: str = "/admin/dashboard"):
+async def auto_login(nonce: str = "", redirect: str = "/admin/dashboard"):
     """
-    Auto-login using API key and redirect to the target admin page.
+    Auto-login using a one-time nonce.
 
-    Used by the macOS menubar app to open admin pages with automatic
-    authentication, bypassing the manual login form.
-
-    Args:
-        key: The API key for authentication.
-        redirect: The path to redirect to after login. Must start with /admin.
-
-    Returns:
-        HTTP 302 redirect with session cookie set.
+    The macOS app creates a nonce via POST /admin/api/create-auto-login,
+    then opens this URL with just the nonce. The API key never appears in the URL.
     """
     if not redirect.startswith("/admin"):
         raise HTTPException(status_code=400, detail="Invalid redirect path")
 
-    global_settings = _get_global_settings()
-    server_api_key = global_settings.auth.api_key if global_settings else None
+    authenticated = False
 
-    # Main key only — sub keys must not grant admin login
-    if not key or not server_api_key or not verify_api_key(key, server_api_key):
+    # Nonce-based auth
+    if nonce:
+        entry = _auto_login_nonces.pop(nonce, None)
+        if entry:
+            expiry, nonce_redirect = entry
+            if time.time() <= expiry:
+                authenticated = True
+                redirect = nonce_redirect
+
+    if not authenticated:
         return RedirectResponse(url="/admin", status_code=302)
 
     token = create_session_token()
@@ -1213,6 +1299,7 @@ async def auto_login(key: str = "", redirect: str = "/admin/dashboard"):
         value=token,
         httponly=True,
         samesite="lax",
+        secure=_should_use_secure_cookies(),
         max_age=86400,
     )
     return response
@@ -2219,7 +2306,7 @@ async def get_global_settings(is_admin: bool = Depends(require_admin)):
         },
         "auth": {
             "api_key_set": bool(global_settings.auth.api_key),
-            "api_key": global_settings.auth.api_key or "",
+            "api_key": _mask_api_key(global_settings.auth.api_key),
             "skip_api_key_verification": global_settings.auth.skip_api_key_verification,
             "sub_keys": [sk.to_dict() for sk in global_settings.auth.sub_keys],
         },
@@ -2642,16 +2729,19 @@ async def update_global_settings(
 
     # Apply auth settings (API key change)
     if request.api_key is not None:
-        from ..server import _server_state
+        # Skip if the submitted value is the masked version (no change intended)
+        current_masked = _mask_api_key(global_settings.auth.api_key)
+        if request.api_key != current_masked:
+            from ..server import _server_state
 
-        is_valid, error_msg = validate_api_key(request.api_key)
-        if not is_valid:
-            raise HTTPException(status_code=400, detail=error_msg)
+            is_valid, error_msg = validate_api_key(request.api_key)
+            if not is_valid:
+                raise HTTPException(status_code=400, detail=error_msg)
 
-        global_settings.auth.api_key = request.api_key
-        _server_state.api_key = request.api_key
-        runtime_applied.append("api_key")
-        logger.info("API key updated via admin settings")
+            global_settings.auth.api_key = request.api_key
+            _server_state.api_key = request.api_key
+            runtime_applied.append("api_key")
+            logger.info("API key updated via admin settings")
 
     if request.skip_api_key_verification is not None:
         global_settings.auth.skip_api_key_verification = request.skip_api_key_verification
@@ -2685,30 +2775,50 @@ async def update_global_settings(
 
 def _tail_file(file_path: Path, num_lines: int) -> tuple[str, int]:
     """
-    Read the last N lines of a file efficiently.
+    Read the last N lines of a file using reverse-seek.
 
-    Uses a deque to efficiently keep only the last N lines in memory.
+    O(N * avg_line_length) instead of O(file_size) for large files.
 
     Args:
         file_path: Path to the log file.
         num_lines: Number of lines to return.
 
     Returns:
-        Tuple of (content_string, total_line_count)
+        Tuple of (content_string, estimated_total_line_count)
     """
     if not file_path.exists():
         return "", 0
 
-    # Use deque for efficient tail operation
-    lines = deque(maxlen=num_lines)
-    total_lines = 0
+    try:
+        file_size = file_path.stat().st_size
+        if file_size == 0:
+            return "", 0
 
-    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            lines.append(line)
-            total_lines += 1
+        with open(file_path, "rb") as f:
+            # For small files, just read the whole thing
+            if file_size < 8192:
+                data = f.read().decode("utf-8", errors="replace")
+                all_lines = data.splitlines(keepends=True)
+                total_lines = len(all_lines)
+                return "".join(all_lines[-num_lines:]), total_lines
 
-    return "".join(lines), total_lines
+            # Read chunks from end of file to collect enough lines
+            chunk_size = 8192
+            lines_found: list[str] = []
+            position = file_size
+
+            while position > 0 and len(lines_found) < num_lines + 1:
+                read_size = min(chunk_size, position)
+                position -= read_size
+                f.seek(position)
+                chunk = f.read(read_size).decode("utf-8", errors="replace")
+                lines_found = chunk.splitlines(keepends=True) + lines_found
+
+            tail = lines_found[-num_lines:] if len(lines_found) > num_lines else lines_found
+            total_estimate = max(len(lines_found), num_lines)
+            return "".join(tail), total_estimate
+    except OSError:
+        return "", 0
 
 
 def _get_available_log_files(log_dir: Path) -> List[str]:
@@ -3149,7 +3259,7 @@ async def get_server_stats(
         **snapshot,
         "host": host,
         "port": port,
-        "api_key": api_key or "",
+        "has_api_key": bool(api_key),
         "cli_prefix": get_cli_prefix(),
         "claude_code_context_scaling_enabled": (
             global_settings.claude_code.context_scaling_enabled
