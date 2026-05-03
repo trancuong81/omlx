@@ -746,7 +746,6 @@ class EnginePool:
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
-                        trust_remote_code=trust_remote_code,
                     )
                     await engine.start()
 
@@ -776,7 +775,6 @@ class EnginePool:
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
-                        trust_remote_code=trust_remote_code,
                     )
                     await engine.start()
 
