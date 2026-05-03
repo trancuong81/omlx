@@ -1455,6 +1455,7 @@ class VLMBatchedEngine(BaseEngine):
         messages: list[dict[str, Any]],
         tools: list[dict] | None,
         kwargs: dict,
+        preloaded: tuple | None = None,
     ) -> Tuple[str | list[int], Any, dict | None, str | None, int, List[Tuple[int, str]]]:
         """
         Process chat messages, extracting images and preparing VLM inputs.
