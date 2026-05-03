@@ -39,6 +39,20 @@ from .request import Request, RequestOutput, RequestStatus, SamplingParams
 from .exceptions import is_cache_corruption_error
 
 
+def _sync_generation_stream():
+    """Synchronize the generation stream, tolerating thread-local restrictions.
+
+    MLX >=0.31.2 enforces thread-local stream ownership: synchronize(stream)
+    fails if the stream was created on a different thread.  mlx-lm >=0.31.3
+    uses ThreadLocalStream which works cross-thread, but we fall back
+    gracefully for older versions.
+    """
+    try:
+        mx.synchronize(generation_stream)
+    except RuntimeError:
+        pass
+
+
 def _sync_and_clear_cache():
     """Synchronize in-flight GPU work before clearing the Metal buffer cache.
 
@@ -50,7 +64,7 @@ def _sync_and_clear_cache():
 
     See: https://github.com/jundot/omlx/issues/300
     """
-    mx.synchronize(generation_stream)
+    _sync_generation_stream()
     mx.synchronize()  # default stream
     mx.clear_cache()
 
@@ -1787,7 +1801,7 @@ class Scheduler:
         try:
             # Synchronize pending generation_stream operations before
             # accessing batch cache tensors.
-            mx.synchronize(generation_stream)
+            _sync_generation_stream()
             with mx.stream(generation_stream):
                 result = self.batch_generator.extract_cache([uid])
                 if uid not in result:
@@ -2695,7 +2709,7 @@ class Scheduler:
             # that replaces references to arrays still used by in-flight
             # Metal command buffers.  Without this barrier the Metal driver
             # can hit 'completeMemory() prepare count underflow'.
-            mx.synchronize(generation_stream)
+            _sync_generation_stream()
             self._remove_uid_from_active_batch(uid)
             if hasattr(self.model, "unregister_rope_delta"):
                 self.model.unregister_rope_delta(uid)
@@ -3427,7 +3441,7 @@ class Scheduler:
         # store_cache -> mx.save_safetensors triggers implicit mx.eval() which
         # can conflict with async Metal operations on the generation stream.
         if finished_ids:
-            mx.synchronize(generation_stream)
+            _sync_generation_stream()
 
         # SpecPrefill: restore original RoPE if active request finished
         for rid in finished_ids:
@@ -3559,7 +3573,7 @@ class Scheduler:
                 # batch_generator.next() call.  Without this barrier the Metal
                 # driver can hit 'completeMemory() prepare count underflow'.
                 # (Mirrors the fix in _do_abort_request, commit 634603f)
-                mx.synchronize(generation_stream)
+                _sync_generation_stream()
                 self._remove_uid_from_active_batch(uid)
                 if hasattr(self.model, "unregister_rope_delta"):
                     self.model.unregister_rope_delta(uid)
